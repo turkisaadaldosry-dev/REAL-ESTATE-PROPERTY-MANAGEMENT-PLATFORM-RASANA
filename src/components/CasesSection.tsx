@@ -51,17 +51,87 @@ function isValidLink(urlStr: string | undefined | null): boolean {
   return clean.startsWith('http://') || clean.startsWith('https://') || clean.startsWith('www.');
 }
 
-// Helper to format time (8..11 => ص, 12..16 or 12..4 => م)
+// Helper to normalize Arabic-Indic and Eastern Arabic digits to Western digits
+function normalizeArabicDigits(str: string): string {
+  return str
+    .replace(/[٠-٩]/g, d => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+    .replace(/[۰-۹]/g, d => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)));
+}
+
+// Helper to parse time string into minutes since midnight (0..1439) for chronological sorting
+function parseTimeToMinutes(timeStr: string | undefined | null): number | null {
+  if (!timeStr) return null;
+  const clean = normalizeArabicDigits(timeStr.trim()).toLowerCase();
+  if (!clean || clean === '-' || clean === 'لا يوجد' || clean === 'موعد تسليم') return null;
+
+  const match = clean.match(/(\d{1,2})(?:[:.](\d{1,2}))?(?::\d{1,2})?/);
+  if (!match) return null;
+
+  let hour = parseInt(match[1], 10);
+  const minute = match[2] ? parseInt(match[2], 10) : 0;
+
+  if (isNaN(hour) || isNaN(minute) || hour < 0 || hour > 23 || minute < 0 || minute > 59) {
+    return null;
+  }
+
+  const hasPM =
+    clean.includes('مساء') ||
+    /(?:^|[\s\d])pm(?:\b|$)/.test(clean) ||
+    /(?:^|[\s\d])p\.m\.?(?:\b|$)/.test(clean) ||
+    /(?:^|[\s\d])م(?:\s|\.|$)/.test(clean);
+  const hasAM =
+    clean.includes('صباح') ||
+    /(?:^|[\s\d])am(?:\b|$)/.test(clean) ||
+    /(?:^|[\s\d])a\.m\.?(?:\b|$)/.test(clean) ||
+    /(?:^|[\s\d])ص(?:\s|\.|$)/.test(clean);
+
+  if (hasPM && !hasAM) {
+    if (hour < 12) hour += 12;
+  } else if (hasAM && !hasPM) {
+    if (hour === 12) hour = 0;
+  } else {
+    // Align with court working hours when AM/PM is omitted: 7..11 => AM, 1..6 => PM, 12..23 => 24h
+    if (hour >= 1 && hour <= 6) {
+      hour += 12;
+    }
+  }
+
+  return hour * 60 + minute;
+}
+
+// Helper to format time (7..11 => ص, 12..18 or 1..6 => م)
 function formatTimeHour(timeStr: string): string {
   if (!timeStr) return '-';
-  const clean = timeStr.trim();
-  const match = clean.match(/(\d{1,2}):?(\d{2})?/);
+  const clean = normalizeArabicDigits(timeStr.trim());
+  const lower = clean.toLowerCase();
+  const match = lower.match(/(\d{1,2})(?:[:.](\d{1,2}))?(?::\d{1,2})?/);
   if (match) {
     let hour = parseInt(match[1], 10);
-    const minute = match[2] || '00';
-    if (hour >= 8 && hour <= 11) {
+    const minute = (match[2] || '00').padStart(2, '0');
+    const hasPM =
+      lower.includes('مساء') ||
+      /(?:^|[\s\d])pm(?:\b|$)/.test(lower) ||
+      /(?:^|[\s\d])p\.m\.?(?:\b|$)/.test(lower) ||
+      /(?:^|[\s\d])م(?:\s|\.|$)/.test(lower);
+    const hasAM =
+      lower.includes('صباح') ||
+      /(?:^|[\s\d])am(?:\b|$)/.test(lower) ||
+      /(?:^|[\s\d])a\.m\.?(?:\b|$)/.test(lower) ||
+      /(?:^|[\s\d])ص(?:\s|\.|$)/.test(lower);
+
+    if (hasPM && !hasAM) {
+      if (hour > 12) hour -= 12;
+      if (hour === 0) hour = 12;
+      return `${hour}:${minute} م`;
+    }
+    if (hasAM && !hasPM) {
+      if (hour === 0) hour = 12;
+      if (hour > 12) hour -= 12;
       return `${hour}:${minute} ص`;
-    } else if (hour >= 12 || hour <= 4) {
+    }
+    if (hour >= 7 && hour <= 11) {
+      return `${hour}:${minute} ص`;
+    } else if (hour >= 12 || (hour >= 1 && hour <= 6)) {
       if (hour > 12) hour = hour - 12;
       return `${hour}:${minute} م`;
     }
@@ -137,7 +207,7 @@ function getEventBadgeInfo(ev: {
 // Helper to parse date strings from Google Sheets (handles YYYY-MM-DD, DD/MM/YYYY, D/M/YYYY)
 function parseDateString(dStr: string): Date | null {
   if (!dStr) return null;
-  const clean = dStr.trim();
+  const clean = normalizeArabicDigits(dStr.trim());
   if (!clean || clean === '-' || clean === 'لا يوجد') return null;
 
   // Pattern 1: YYYY-MM-DD or YYYY/MM/DD or YYYY.MM.DD
@@ -168,10 +238,11 @@ function parseDateString(dStr: string): Date | null {
     }
   }
 
-  // Fallback: Date.parse
+  // Fallback: Date.parse (normalized to local start of day)
   const t = Date.parse(clean);
   if (!isNaN(t)) {
-    return new Date(t);
+    const dt = new Date(t);
+    return new Date(dt.getFullYear(), dt.getMonth(), dt.getDate());
   }
 
   return null;
@@ -500,6 +571,7 @@ export default function CasesSection() {
       type: 'hearing' | 'memo';
       dateStr: string;
       timeStr: string;
+      timeMinutes: number | null;
       caseNumber: string;
       plaintiff: string;
       defendant: string;
@@ -527,6 +599,7 @@ export default function CasesSection() {
         type: 'hearing',
         dateStr: h.hearingDate,
         timeStr: formatTimeHour(h.hearingTime),
+        timeMinutes: parseTimeToMinutes(h.hearingTime),
         caseNumber: h.caseNumber || (cRef ? cRef.caseNumber : 'جلسة قضائية'),
         plaintiff: cRef ? cRef.plaintiff : '-',
         defendant: cRef ? cRef.defendant : '-',
@@ -544,6 +617,7 @@ export default function CasesSection() {
         type: 'memo',
         dateStr: m.dueDate,
         timeStr: 'موعد تسليم',
+        timeMinutes: null,
         caseNumber: m.caseNumber || (cRef ? cRef.caseNumber : 'مذكرة قضائية'),
         plaintiff: cRef ? cRef.plaintiff : '-',
         defendant: cRef ? cRef.defendant : '-',
@@ -554,10 +628,33 @@ export default function CasesSection() {
       });
     });
 
+    // Sort strictly by closest date first, then earliest time first (top to bottom)
     events.sort((a, b) => {
+      if (a.dateObj && !b.dateObj) return -1;
+      if (!a.dateObj && b.dateObj) return 1;
+
       if (a.dateObj && b.dateObj) {
-        return a.dateObj.getTime() - b.dateObj.getTime();
+        const dayA = new Date(a.dateObj.getFullYear(), a.dateObj.getMonth(), a.dateObj.getDate()).getTime();
+        const dayB = new Date(b.dateObj.getFullYear(), b.dateObj.getMonth(), b.dateObj.getDate()).getTime();
+        if (dayA !== dayB) {
+          return dayA - dayB;
+        }
       }
+
+      if (a.timeMinutes !== null && b.timeMinutes !== null) {
+        if (a.timeMinutes !== b.timeMinutes) {
+          return a.timeMinutes - b.timeMinutes;
+        }
+      } else if (a.timeMinutes !== null) {
+        return -1;
+      } else if (b.timeMinutes !== null) {
+        return 1;
+      }
+
+      if (a.type !== b.type) {
+        return a.type === 'hearing' ? -1 : 1;
+      }
+
       return 0;
     });
 
@@ -734,7 +831,18 @@ export default function CasesSection() {
     // Fill current month days
     for (let d = 1; d <= totalDays; d++) {
       const dateObj = new Date(year, month, d);
-      const dayHearings = hearings.filter(h => dateMatches(h.hearingDate, dateObj));
+      const dayHearings = hearings
+        .filter(h => dateMatches(h.hearingDate, dateObj))
+        .sort((a, b) => {
+          const timeA = parseTimeToMinutes(a.hearingTime);
+          const timeB = parseTimeToMinutes(b.hearingTime);
+          if (timeA !== null && timeB !== null) {
+            return timeA - timeB;
+          }
+          if (timeA !== null) return -1;
+          if (timeB !== null) return 1;
+          return 0;
+        });
       const dayMemos = memos.filter(m => dateMatches(m.dueDate, dateObj));
 
       daysArray.push({
